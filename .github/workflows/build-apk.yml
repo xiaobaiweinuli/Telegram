@@ -1,19 +1,13 @@
-# Telegram Android — GitHub Actions：构建 3 个 APK（无混淆）并发布 Release
+# Telegram Android — 构建主版、web 版和华为版 APK，按触发条件发布 Release。
 #
-# 约束：不改仓库代码，本 yml 是唯一新增文件。构建时用 -I 注入 init 脚本 （$RUNNER_TEMP），运行时关闭各模块混淆与资源瘦身，不入库。
+# repository_dispatch 和在 master 上未指定 build_ref 的手动运行会尝试同步上游。
+# 同步路径使用 check 实际检出的 master SHA。手动指定 build_ref 时按该提交构建。
+# 手动在其他 ref 上运行且未指定 build_ref 时使用触发 SHA。
+# 自动触发会检查对应版本的正式 Release，已有至少三个 APK 和 latest.json 时跳过。
 #
-# 构建/发布：单次调用并行构建 主版/web/华为，校验齐全后一次性发布；
-#   正文 = 3 列表格（直链 + 包名 + 说明，写 $RUNNER_TEMP 不作资产）+ generate_release_notes 追加。
-#   资产另含 latest.json（App 更新检查入口，URL 固定为 /releases/latest/download/latest.json）
-#
-# 触发：手动 Run / webhook 推送（都先自动同步上游；手动填了 build_ref 则跳过同步，按历史 commit 构建）
-#   同步后按 master 头构建（check 把实际检出的 commit 传给 build）；github.sha 是触发快照，改不动
-#   守卫：v<APP_VERSION_NAME>.<APP_VERSION_CODE> 已发布且含 ≥3 个 APK + latest.json → 秒跳；半成品由再次运行补齐
-#   手动可填 build_ref = 上游 commit 哈希 → 按历史整树构建（回补漏建版本），留空 = 当前 commit
-#
-# 要点：NDK/CMake 靠 AGP 自动下载（实测 13s）；ccache 跨版本复用原生编译对象（init 注入套壳，
-#   实测热缓存 43m→9m49s、命中 6913/13826）；ABI 默认 arm64-v8a，产物名带 -arm64/-armv7-arm64/-all
-#   后缀且 lib 集合逐包自检；JVM "-Xmx4g -XX:MaxMetaspaceSize=1g"；actions 全 Node24；签名 = 仓库 keystore
+# 一次 Gradle 调用执行三个任务，共用该次调用中的原生构建任务。
+# 临时 init 脚本关闭应用模块的混淆和资源缩减，并配置 ccache 和目标 ABI。
+# 默认仅构建 arm64-v8a。发布产物包含三个 APK 和客户端更新清单 latest.json。
 
 name: Build Telegram APK
 
@@ -41,7 +35,7 @@ on:
 
 permissions:
   contents: write
-  actions: write      # 删同名旧 ccache 缓存（缓存不可变，否则 save 永远被拒）
+  actions: write      # 当前缓存流程在保存前通过 API 删除同名条目
 
 concurrency:
   group: build-apk-${{ github.ref }}
@@ -50,18 +44,16 @@ concurrency:
 jobs:
   # ── 轻量守卫 job ──
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:
       should_build: ${{ steps.guard.outputs.should_build }}
       head_sha: ${{ steps.head.outputs.sha }}
     steps:
-      # 官方 Sync fork API（200=同步 / 409=冲突 / 422=已最新或未配 upstream；branch 走 body）
-      #   触发条件：webhook 必定同步；手动运行仅在 master 上且未填 build_ref 时同步
-      #   （填了 build_ref 是要回补某个历史版本，此时同步无用且会让它检出的树变味）
+      # Sync fork API 返回 200 表示成功，409 表示冲突，422 表示因其他原因无法同步。
+      # 当前流程对 422 降级继续，随后检出 master。
       - name: 同步上游
         id: sync
-        # 单行表达式：多行折叠在新旧解析器上表现不一，宁可长一行
         if: github.event_name == 'repository_dispatch' || (github.event_name == 'workflow_dispatch' && github.event.inputs.build_ref == '' && github.ref == 'refs/heads/master')
         env:
           GH_TOKEN: ${{ github.token }}
@@ -83,8 +75,8 @@ jobs:
               ;;
             422) echo "已是最新或未配置 upstream（422）" ;;
             409|*)
-              # webhook：同步就是本次触发的目的，失败即中止
-              # 手动：冲突不该让人连构建都跑不了 → 只警告，按当前 master 头继续
+              # 此分支处理 200 和 422 之外的 HTTP 响应。
+              # 自动触发中止，手动触发告警后继续使用 master。
               if [ "$GITHUB_EVENT_NAME" = "repository_dispatch" ]; then
                 echo "::error::同步失败（$code）：与上游存在 merge conflict 或 API 异常，需人工解决"
                 exit 1
@@ -97,7 +89,7 @@ jobs:
 
       - uses: actions/checkout@v6
         with:
-          # 同步过 → 取同步后的 master 头；未同步（填了 build_ref / 非 master 分支）→ 按触发 commit
+          # 同步步骤允许继续时检出 master。跳过同步步骤时先检出触发 SHA。
           ref: ${{ steps.sync.outputs.synced == 'true' && 'master' || github.sha }}
           fetch-depth: 1
 
@@ -118,8 +110,8 @@ jobs:
           VN="$(grep -m1 '^APP_VERSION_NAME=' gradle.properties | cut -d= -f2-)"
           VC="$(grep -m1 '^APP_VERSION_CODE=' gradle.properties | cut -d= -f2-)"
           TAG="v${VN}.${VC}"
-          # 半成品（上传中断/草稿/资产<3）放行重跑，softprops 幂等补齐；
-          # 换 ABI 模式重发同版本会被跳过（≥3 且有latest.json）→ 需先删该 Release（Release 名不含 ABI）
+          # 守卫只计数 APK 和 latest.json。草稿或资产不足时允许重新构建。
+          # 手动运行绕过守卫，版本 tag 不区分 ABI。
           err=/tmp/rel.err
           row="$(gh release view "$TAG" --json isDraft,assets \
                  --jq '[.isDraft,
@@ -145,7 +137,7 @@ jobs:
   build:
     needs: check
     if: needs.check.outputs.should_build == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 240
     env:
       CCACHE_DIR: /home/runner/.ccache
@@ -155,7 +147,7 @@ jobs:
       CCACHE_SLOPPINESS: file_stat_matches,include_file_mtime,include_file_ctime,time_macros
 
     steps:
-      # ── 1. 检出（build_ref 指定时 = 历史 commit 整树，版本命名自动跟随）──
+      # ── 1. 优先检出 build_ref 解析出的 SHA，否则沿用 check 记录的 SHA ──
       - name: 解析构建目标 commit（仅手动输入哈希时）
         id: findref
         shell: bash
@@ -173,7 +165,7 @@ jobs:
             echo "::error::build_ref 只接受 commit 哈希（7-40 位十六进制，版本号已不支持；到上游 commits 页复制）。收到：${INPUT}"
             exit 1
           fi
-          # 存在性预检：1 次 API 调用
+          # 将完整或缩写哈希解析为 API 返回的完整 SHA。
           sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${INPUT}" --jq .sha 2>/tmp/sha.err)" || {
             echo "::error::commit ${INPUT} 在本仓库历史中不存在（上游分支的提交需先经 webhook 同步进来）"
             head -3 /tmp/sha.err || true
@@ -183,16 +175,13 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Checkout（含全部子模块）
+        id: checkout
         uses: actions/checkout@v6
         with:
           ref: ${{ steps.findref.outputs.sha || needs.check.outputs.head_sha || github.sha }}
           fetch-depth: 1
+          # checkout 会递归同步并初始化子模块，按主仓库记录的提交检出。
           submodules: recursive
-
-      - name: 子模块二次保险
-        run: |
-          git submodule sync --recursive
-          git submodule update --init --recursive --depth 1
 
       # ── 2. JDK 17 + Gradle 缓存 ──
       - name: 设置 JDK 17
@@ -201,7 +190,8 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # 缓存：非默认分支/tag 只读；key 含内容哈希、靠前缀恢复；cleanup=always + 排除 build-cache-1 控体积
+      # setup-gradle 主缓存按 job、Runner 和提交区分，部分缓存组件按内容去重。
+      # 非默认分支和 tag 默认只读。排除本地任务构建缓存以控制体积。
       - name: 设置 Gradle（依赖与构建缓存）
         uses: gradle/actions/setup-gradle@v6
         with:
@@ -226,14 +216,14 @@ jobs:
             ccache-${{ runner.os }}-ndk27.2-
 
       # ── 3. 构建期注入（临时 init 脚本，不修改仓库源码）──
-      #   init 脚本：关混淆/资源瘦身 + ccache 套壳 + ABI 收窄
+      # 应用模块关闭混淆和资源缩减。Android 应用与库模块都配置 ccache 和 ABI。
       - name: 生成 CI 注入脚本
         shell: bash
         env:
           NO_MINIFY_INIT: ${{ runner.temp }}/no-minify.init.gradle
         run: |
           cat > "$NO_MINIFY_INIT" <<'GROOVY'
-          // 运行时注入，不改仓库代码：①关各模块混淆/资源瘦身 ②native 构建套 ccache
+          // 在项目配置阶段注入构建选项。
           gradle.beforeProject { proj ->
               proj.afterEvaluate {
                   if (proj.plugins.hasPlugin('com.android.application')) {
@@ -253,11 +243,10 @@ jobs:
                       def wantAbi = System.getenv('CI_ABI')
                       if (wantAbi) {
                           def abis = wantAbi.split(',') as Set
-                          // defaultConfig：覆盖没有 flavor 的模块（TMessagesProj 库承载全部原生编译，
-                          //   它没有 productFlavors，只写 flavor 分支会空转 → 4 个 ABI 全编）
+                          // TMessagesProj 库没有 product flavor，从 defaultConfig 读取 ABI。
                           proj.android.defaultConfig.ndk.abiFilters.clear()
                           abis.each { proj.android.defaultConfig.ndk.abiFilters.add(it) }
-                          // 有 flavor 的模块：flavor 会覆盖 defaultConfig，必须逐个再设一遍
+                          // 各 flavor 自己声明的 ABI 也要改为本次选择。
                           proj.android.productFlavors.all { f ->
                               f.ndk.abiFilters.clear()
                               abis.each { f.ndk.abiFilters.add(it) }
@@ -291,19 +280,20 @@ jobs:
           echo "ABI_SUFFIX=$S" >> "$GITHUB_ENV"      # 供产物命名标注
           echo "目标 ABI：${A:-（仓库默认 4 ABI）}，后缀 ${S}"
 
-      # ── 5. 确定 Release tag（取自代码版本名+版本号；导出 RELEASE_TAG 供正文直链）──
+      # ── 5. 未指定 build_ref 时可沿用触发标签，其余按发布输入和源码版本决定 ──
       - name: 确定 Release Tag
         id: rel
         shell: bash
         env:
           PUBLISH_RELEASE_INPUT: ${{ github.event.inputs.publish_release }}
+          BUILD_REF_SHA: ${{ steps.findref.outputs.sha }}
         run: |
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ -z "$BUILD_REF_SHA" ]; then
             T="$GITHUB_REF_NAME"
           elif [ "$PUBLISH_RELEASE_INPUT" = "false" ]; then
             T=""    # 手动取消勾选"发布" → 不发 Release
           else
-            # 手动/webhook → Release 名 = v<APP_VERSION_NAME>.<APP_VERSION_CODE>
+            # 从实际检出源码的版本名和版本号派生 Release tag。
             VN="$(grep -m1 '^APP_VERSION_NAME=' gradle.properties | cut -d= -f2-)"
             VC="$(grep -m1 '^APP_VERSION_CODE=' gradle.properties | cut -d= -f2-)"
             if [ -z "$VN" ] || [ -z "$VC" ]; then
@@ -311,7 +301,7 @@ jobs:
               exit 1
             fi
             T="v${VN}.${VC}"
-            # 派生 tag 同样过字符校验：上游版本名含怪字符时在此早失败、错误清晰
+            # 对派生 tag 做字符检查，提前发现不符合命名约定的版本名。
             if ! printf '%s' "$T" | grep -Eq '^[A-Za-z0-9._/-]+$'; then
               echo "::error::版本号派生的 tag 非法（仅允许 字母/数字/. _ - /）：${T}"
               exit 1
@@ -320,12 +310,14 @@ jobs:
           echo "tag=$T" >> "$GITHUB_OUTPUT"
           echo "RELEASE_TAG=$T" >> "$GITHUB_ENV"   # 未发布时为空 → 打包回退纯文本
 
-      # ── 6. 构建：单次调用并行三任务（自签：向命令追加 -PRELEASE_*="${{ secrets.… }}"）──
+      # ── 6. 一次 Gradle 调用执行三个 APK 任务，复用公共任务 ──
+      # 三个应用模块的 signingConfigs 指向仓库中的 release.keystore。
       - name: 构建主版 / web 版 / 华为版（方案A 无混淆）
         env:
           NO_MINIFY_INIT: ${{ runner.temp }}/no-minify.init.gradle
         run: |
           set -o pipefail
+          sed -bi '/^[[:blank:]]*android\.defaults\.buildfeatures\.buildconfig[[:blank:]]*=/d' gradle.properties
           ./gradlew --stacktrace \
             -I "$NO_MINIFY_INIT" \
             -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" \
@@ -338,8 +330,8 @@ jobs:
         if: always()
         run: ccache -s || true
 
-      # ccache 缓存不可变：同名条目一旦存在，后续 save 一律被拒（日志里的 "Failed to save"），
-      # 命中率就永远停在首次那份 → 保存前先删同名条目，让本次成果能写进去
+      # GitHub Actions 的同键缓存不可覆盖。当前流程先删除后保存。
+      # 两步使用 always()，Gradle 失败后也会尝试执行。
       - name: 删除同名旧 ccache 缓存
         if: always()
         env:
@@ -366,7 +358,7 @@ jobs:
           find TMessagesProj/.cxx -type f \( -name '*.log' -o -name '*.txt' \) 2>/dev/null \
             | head -n 20 | while IFS= read -r f; do echo "--- $f ---"; tail -n 100 "$f"; done
 
-      # ── 7. 打包：三产物齐全才放行 + 逐模块断言；正文 3 列表格写 $RUNNER_TEMP + latest.json 作资产 ──
+      # ── 7. 核对产物并生成更新清单，Release 正文写到 RUNNER_TEMP ──
       - name: 打包产物
         id: pkg
         shell: bash
@@ -375,7 +367,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 自检：init 必须为 3 个 application 模块各打印过 [no-minify]
+          # 用三个应用模块的日志标记确认 init 脚本执行了对应配置分支。
           for m in :TMessagesProj_App :TMessagesProj_AppStandalone :TMessagesProj_AppHuawei; do
             grep -q "\[no-minify\] $m " gradle-build.log || { echo "::error::方案A init 未覆盖模块 $m"; exit 1; }
           done
@@ -385,8 +377,8 @@ jobs:
           grep -qE '\[ccache\] :TMessagesProj$' gradle-build.log \
             || echo "::warning::init 未向 TMessagesProj 注入 ccache 套壳（构建仍有效，但未加速）"
 
-          # ABI 收窄自检（仅警告）：① init 是否打印 [abi] ② 实际编译的 ABI 是否只剩请求的
-          #（APK 内 lib 集合在下方 dist 上做最终裁决；这里查的是"有没有白编别的 ABI"）
+          # 用 init 标记和 configureCMake 任务行检查受限模式是否编译了额外的 ABI。
+          # 这里仅告警，受限模式还会检查 APK 内的 lib 目录。
           if [ -n "${CI_ABI:-}" ]; then
             grep -qE "\[abi\] :TMessagesProj -> " gradle-build.log \
               || echo "::warning::init 未打印 [abi] 行（ABI 收窄可能未生效）"
@@ -412,12 +404,28 @@ jobs:
           echo "huawei=${NAME}-huawei.apk" >> "$GITHUB_OUTPUT"
           mkdir -p dist
 
+          # 从对应变体的 AGP 元数据读取唯一 APK。旧产物没有元数据时沿用原路径。
           req() {
-            if [ -f "$1" ]; then
-              cp "$1" "dist/$2"
+            local apk_path="$1" dest="$2" variant_dir output_name
+            variant_dir="$(dirname "$apk_path")"
+            if [ -f "$variant_dir/output-metadata.json" ]; then
+              if ! output_name="$(jq -er '
+                .elements
+                | select(type == "array" and length == 1)
+                | .[0].outputFile
+                | strings
+                | select(test("^[^/\\\\]+[.]apk$"))
+              ' "$variant_dir/output-metadata.json")"; then
+                echo "::error::无法从 $variant_dir/output-metadata.json 确定唯一的 APK"
+                return 1
+              fi
+              apk_path="$variant_dir/$output_name"
+            fi
+            if [ -f "$apk_path" ]; then
+              cp "$apk_path" "dist/$dest"
             else
-              echo "::error::缺少产物 $2（预期路径：$1）"
-              find "$(dirname "$1")/.." -type f 2>/dev/null | head -n 30 >&2 || true
+              echo "::error::缺少产物 $dest（预期路径：$apk_path）"
+              find "$variant_dir/.." -type f 2>/dev/null | head -n 30 >&2 || true
               return 1
             fi
           }
@@ -425,7 +433,7 @@ jobs:
           req "TMessagesProj_AppStandalone/build/outputs/apk/afat/standalone/app.apk" "${NAME}-web.apk"
           req "TMessagesProj_AppHuawei/build/outputs/apk/afat/release/app-huawei.apk" "${NAME}-huawei.apk"
 
-          # ABI 自检：APK 内 lib 目录集合必须与请求一致（防注入失效却照发）
+          # 受限 ABI 模式要求各 APK 的 lib 目录集合与选择一致。all 沿用上游配置。
           if [ -n "${CI_ABI:-}" ]; then
             exp="$(printf '%s' "$CI_ABI" | tr ',' '\n' | sort | paste -sd, -)"
             for f in dist/*.apk; do
@@ -438,11 +446,9 @@ jobs:
             echo "ABI 自检通过：${exp}"
           fi
 
-          # latest.json：App 更新检查的固定入口。文件名、URL、字段名一次性冻结 —— 改了就断老客户端。
-          #   客户端请求 <repo>/releases/latest/download/latest.json（资产下载，不吃 API 限额）；
-          #   /releases/latest 只认最新正式 Release（不含草稿/预发布），缺失该资产即 404、不会回退。
-          #   version = 裸版本名（无 v 前缀）；version_code = 整数（--argjson，客户端 optInt 直读）。
-          #   label = 「渠道 (文件名主干)」，供弹窗单行显示；$s 由 NAME 剥 telegram- 前缀得到，与 url 同源。
+          # 客户端从 <repo>/releases/latest/download/latest.json 读取更新清单。
+          # GitHub 选中的 Latest 正式 Release 必须包含该资产。保留现有文件名和字段契约。
+          # version 使用源码版本名，version_code 为整数，label 含渠道和文件名主干。
           sha_of() { sha256sum "dist/$1" | cut -d' ' -f1; }
           jq -n \
             --arg v "$VN" --argjson vc "$VC" --arg abi "${CI_ABI:-4abi}" \
@@ -476,7 +482,7 @@ jobs:
             echo
             echo "- commit: \`${SHA}\`"
             echo "- 构建形态：无混淆（R8 全关）· ABI：${CI_ABI:-仓库默认 4 ABI} · 签名 = 仓库 release.keystore"
-            # 上游变更走 API：浅克隆（fetch-depth 1）下 git log 只看得到 1 条提交
+            # 用 API 从当前提交向前查找上游版本提交，兼容浅克隆。
             UP="$(gh api "repos/${GITHUB_REPOSITORY}/commits?sha=${SHA}&per_page=20" \
                   --jq '[.[] | select(.commit.message | startswith("update to "))][0].commit.message // empty | split("\n")[0]' \
                   2>/dev/null || true)"
@@ -498,21 +504,23 @@ jobs:
             (cd dist && sha256sum *.apk)
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # ── 8. 单次发布（generate_release_notes 追加于正文后）──
+      # ── 8. 发布 Release 正文和 dist 资产 ──
+      # Action 复用已有 Release，新建正式 Release 时先上传到草稿再发布。
       - name: 发布 Release
         if: steps.rel.outputs.tag != ''
         uses: softprops/action-gh-release@v3
         with:
+          token: ${{ secrets.RELEASE_TOKEN }}
           tag_name: ${{ steps.rel.outputs.tag }}
           name: ${{ env.RELEASE_TITLE }}
-          target_commitish: ${{ steps.findref.outputs.sha || needs.check.outputs.head_sha || github.sha }}
+          target_commitish: ${{ steps.checkout.outputs.commit }}
           prerelease: ${{ contains(steps.rel.outputs.tag, '-') }}
           files: dist/*
           fail_on_unmatched_files: true
           body_path: ${{ runner.temp }}/RELEASENOTES.md
           generate_release_notes: true
 
-      # ── 9. Artifact：三个 APK 分开传（下载时按需取，不用下整包 140MB）──
+      # ── 9. 单独上传三个 APK Artifact，按渠道下载 ──
       #    保留 3 天；overwrite 防止重跑同一 run 时重名报错
       - name: 上传构建产物（主版）
         if: ${{ !cancelled() && steps.pkg.outcome == 'success' }}
