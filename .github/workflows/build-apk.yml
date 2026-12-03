@@ -221,7 +221,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-${{ runner.os }}-ndk27.2-${{ hashFiles('TMessagesProj/jni/**', 'TMessagesProj/**/CMakeLists.txt') }}
+          key: ccache-${{ runner.os }}-ndk27.2-${{ hashFiles('TMessagesProj/jni/**', 'TMessagesProj/**/CMakeLists.txt', '!TMessagesProj/jni/mtproto-engine/bench/**') }}
           restore-keys: |
             ccache-${{ runner.os }}-ndk27.2-
 
@@ -344,7 +344,7 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
-          CACHE_KEY: ccache-${{ runner.os }}-ndk27.2-${{ hashFiles('TMessagesProj/jni/**', 'TMessagesProj/**/CMakeLists.txt') }}
+          CACHE_KEY: ccache-${{ runner.os }}-ndk27.2-${{ hashFiles('TMessagesProj/jni/**', 'TMessagesProj/**/CMakeLists.txt', '!TMessagesProj/jni/mtproto-engine/bench/**') }}
         run: |
           if gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches?key=${CACHE_KEY}" >/dev/null 2>&1; then
             echo "已删除同名旧 ccache 缓存：${CACHE_KEY}"
@@ -357,7 +357,7 @@ jobs:
         uses: actions/cache/save@v5
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-${{ runner.os }}-ndk27.2-${{ hashFiles('TMessagesProj/jni/**', 'TMessagesProj/**/CMakeLists.txt') }}
+          key: ccache-${{ runner.os }}-ndk27.2-${{ hashFiles('TMessagesProj/jni/**', 'TMessagesProj/**/CMakeLists.txt', '!TMessagesProj/jni/mtproto-engine/bench/**') }}
 
       - name: 失败时输出 CMake/Ninja 日志
         if: failure()
