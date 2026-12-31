@@ -6,9 +6,8 @@
 #   重签名后必然 403 → FCM 拿不到 token → 收不到推送。
 #   本脚本把上报的指纹改成官方值，使校验通过（不改 APK 签名，不影响覆盖安装）。
 #
-# 版本自动跟随：从 build.gradle 的 firebase-bom 版本 → BOM POM 解析 messaging 版本 →
-#   messaging POM 解析 installations 版本。上游升级 Firebase 时无需人工改版本号。
-#   补丁目标方法若被改名/移除，这里会硬失败而非静默出错。
+# 版本自动跟随：从 build.gradle 读取 firebase-bom 版本，再从 BOM POM 解析
+#   firebase-installations 的受管版本。补丁目标方法若被改名/移除会硬失败。
 set -euo pipefail
 
 ASM_VER=9.7
@@ -24,28 +23,19 @@ curl -fsSL --max-time 60 \
     -o /tmp/firebase-bom.pom \
     "${MAVEN_BASE}/firebase-bom/${BOM_VER}/firebase-bom-${BOM_VER}.pom" \
     || { echo "::error::下载 firebase-bom ${BOM_VER} POM 失败"; exit 1; }
-MSG_VER="$(python3 -c '
+FIS_VER="$(python3 -c '
 import sys, xml.etree.ElementTree as ET
 root = ET.parse(sys.argv[1]).getroot()
 for dep in root.iter():
     if dep.tag.rsplit("}", 1)[-1] != "dependency":
         continue
     fields = {child.tag.rsplit("}", 1)[-1]: (child.text or "").strip() for child in dep}
-    if fields.get("groupId") == "com.google.firebase" and fields.get("artifactId") == "firebase-messaging":
+    if fields.get("groupId") == "com.google.firebase" and fields.get("artifactId") == "firebase-installations":
         print(fields.get("version", ""))
         break
 ' /tmp/firebase-bom.pom)"
-[ -n "$MSG_VER" ] || { echo "::error::未能从 firebase-bom ${BOM_VER} 的 POM 解析 firebase-messaging 版本"; exit 1; }
-
-echo "firebase-bom=${BOM_VER} → firebase-messaging=${MSG_VER}"
-
-MSG_POM="$(curl -fsSL --max-time 60 \
-    "${MAVEN_BASE}/firebase-messaging/${MSG_VER}/firebase-messaging-${MSG_VER}.pom" || true)"
-FIS_VER="$(printf '%s' "$MSG_POM" | tr -d '\n' \
-           | grep -o '<artifactId>firebase-installations</artifactId>[^<]*<version>[0-9.]*' \
-           | grep -o '<version>[0-9.]*' | head -1 | cut -d'>' -f2 || true)"
-[ -n "$FIS_VER" ] || { echo "::error::未能从 firebase-messaging ${MSG_VER} 的 POM 解析 installations 版本"; exit 1; }
-echo "firebase-messaging=${MSG_VER} → firebase-installations=${FIS_VER}"
+[ -n "$FIS_VER" ] || { echo "::error::未能从 firebase-bom ${BOM_VER} 的 POM 解析 firebase-installations 版本"; exit 1; }
+echo "firebase-bom=${BOM_VER} → firebase-installations=${FIS_VER}"
 
 # ── 2. 下载官方 AAR + POM ──
 BASE="${MAVEN_BASE}/firebase-installations/${FIS_VER}"
