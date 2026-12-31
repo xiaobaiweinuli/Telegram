@@ -6,22 +6,42 @@
 #   重签名后必然 403 → FCM 拿不到 token → 收不到推送。
 #   本脚本把上报的指纹改成官方值，使校验通过（不改 APK 签名，不影响覆盖安装）。
 #
-# 版本自动跟随：从 build.gradle 的 firebase-messaging 版本 → 它的 POM → installations 版本，
-#   上游升级 Firebase 时无需人工干预。补丁目标方法若被改名/移除，这里会硬失败而非静默出错。
+# 版本自动跟随：从 build.gradle 的 firebase-bom 版本 → BOM POM 解析 messaging 版本 →
+#   messaging POM 解析 installations 版本。上游升级 Firebase 时无需人工改版本号。
+#   补丁目标方法若被改名/移除，这里会硬失败而非静默出错。
 set -euo pipefail
 
 ASM_VER=9.7
 ASM_URL="https://repo1.maven.org/maven2/org/ow2/asm/asm/${ASM_VER}/asm-${ASM_VER}.jar"
 MAVEN_BASE="https://dl.google.com/dl/android/maven2/com/google/firebase"
 
-# ── 1. 探测版本（不启动 Gradle，避免配置阶段依赖）──
-# 注意 pipefail 下 glob 无匹配会让 grep 返回 2 → set -e 直接退出，故整体兜底 true
-MSG_VER="$( { cat TMessagesProj/build.gradle TMessagesProj_App*/build.gradle 2>/dev/null || true; } \
-           | grep -ho 'firebase-messaging:[0-9.]*' | head -1 | cut -d: -f2 || true)"
-[ -n "$MSG_VER" ] || { echo "::error::未能从 build.gradle 解析 firebase-messaging 版本"; exit 1; }
+# ── 1. 读取 Firebase BOM，并从 BOM POM 解析实际依赖版本 ──
+BOM_VER="$(grep -ho 'firebase-bom:[0-9.]*' TMessagesProj/build.gradle \
+          | head -1 | cut -d: -f2 || true)"
+[ -n "$BOM_VER" ] || { echo "::error::未能从 TMessagesProj/build.gradle 解析 firebase-bom 版本"; exit 1; }
 
-POM="$(curl -sSL --max-time 60 "${MAVEN_BASE}/firebase-messaging/${MSG_VER}/firebase-messaging-${MSG_VER}.pom" || true)"
-FIS_VER="$(printf '%s' "$POM" | tr -d '\n' \
+curl -fsSL --max-time 60 \
+    -o /tmp/firebase-bom.pom \
+    "${MAVEN_BASE}/firebase-bom/${BOM_VER}/firebase-bom-${BOM_VER}.pom" \
+    || { echo "::error::下载 firebase-bom ${BOM_VER} POM 失败"; exit 1; }
+MSG_VER="$(python3 -c '
+import sys, xml.etree.ElementTree as ET
+root = ET.parse(sys.argv[1]).getroot()
+for dep in root.iter():
+    if dep.tag.rsplit("}", 1)[-1] != "dependency":
+        continue
+    fields = {child.tag.rsplit("}", 1)[-1]: (child.text or "").strip() for child in dep}
+    if fields.get("groupId") == "com.google.firebase" and fields.get("artifactId") == "firebase-messaging":
+        print(fields.get("version", ""))
+        break
+' /tmp/firebase-bom.pom)"
+[ -n "$MSG_VER" ] || { echo "::error::未能从 firebase-bom ${BOM_VER} 的 POM 解析 firebase-messaging 版本"; exit 1; }
+
+echo "firebase-bom=${BOM_VER} → firebase-messaging=${MSG_VER}"
+
+MSG_POM="$(curl -fsSL --max-time 60 \
+    "${MAVEN_BASE}/firebase-messaging/${MSG_VER}/firebase-messaging-${MSG_VER}.pom" || true)"
+FIS_VER="$(printf '%s' "$MSG_POM" | tr -d '\n' \
            | grep -o '<artifactId>firebase-installations</artifactId>[^<]*<version>[0-9.]*' \
            | grep -o '<version>[0-9.]*' | head -1 | cut -d'>' -f2 || true)"
 [ -n "$FIS_VER" ] || { echo "::error::未能从 firebase-messaging ${MSG_VER} 的 POM 解析 installations 版本"; exit 1; }
