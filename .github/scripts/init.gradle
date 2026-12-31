@@ -24,7 +24,8 @@ gradle.beforeProject { proj ->
         println("[local-m2] ${proj.path} -> ${localM2} (firebase-installations only)")
     }
 
-    proj.plugins.withId('com.android.base') {
+    // Android 配置在插件应用后、项目求值完成时注入。
+    proj.afterEvaluate {
         def isApp = proj.plugins.hasPlugin('com.android.application')
         def isLib = proj.plugins.hasPlugin('com.android.library')
         if (!isApp && !isLib) return
@@ -34,26 +35,24 @@ gradle.beforeProject { proj ->
 
         // ② 应用模块关闭混淆与资源缩减
         if (isApp) {
-            androidExt.buildTypes.configureEach { bt ->
+            androidExt.buildTypes.all { bt ->
                 bt.minifyEnabled = false
                 bt.shrinkResources = false
                 println("[no-minify] ${proj.path} : ${bt.name}")
             }
         }
 
-        // ③ 追加 ccache 参数
-        proj.afterEvaluate {
-            def cmakeArgs = androidExt.defaultConfig?.externalNativeBuild?.cmake?.arguments
-            if (cmakeArgs != null) {
-                cmakeArgs.addAll(
-                    '-DCMAKE_C_COMPILER_LAUNCHER=ccache',
-                    '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache'
-                )
-                println("[ccache] ${proj.path}")
-            }
+        // ③ ccache
+        def cmakeArgs = androidExt.defaultConfig?.externalNativeBuild?.cmake?.arguments
+        if (cmakeArgs != null) {
+            cmakeArgs.addAll(
+                '-DCMAKE_C_COMPILER_LAUNCHER=ccache',
+                '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache'
+            )
+            println("[ccache] ${proj.path}")
         }
 
-        // ④ CI_ABI 为空时保持仓库默认配置
+        // ④ 收窄 ABI（CI_ABI 为空时保持仓库默认）
         def wantAbi = System.getenv('CI_ABI')
         if (wantAbi) {
             def abis = wantAbi.split(',')
@@ -62,14 +61,14 @@ gradle.beforeProject { proj ->
 
             if (abis) {
                 androidExt.defaultConfig.ndk.abiFilters.clear()
-                androidExt.defaultConfig.ndk.abiFilters.addAll(abis)
+                abis.each { androidExt.defaultConfig.ndk.abiFilters.add(it) }
 
-                androidExt.productFlavors.configureEach { f ->
+                androidExt.productFlavors.all { f ->
                     f.ndk.abiFilters.clear()
-                    f.ndk.abiFilters.addAll(abis)
+                    abis.each { f.ndk.abiFilters.add(it) }
                 }
 
-                println("[abi] ${proj.path} -> ${abis.join(',')}")
+                println("[abi] ${proj.path} -> ${wantAbi}")
             }
         }
     }
