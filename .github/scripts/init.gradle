@@ -1,62 +1,76 @@
-// CI 构建期注入脚本（通过 -I 传入，不修改仓库源码）
-//
-// 在项目配置完成后执行：
-//   ① 本地 Maven 仓库优先（承载打过补丁的 firebase-installations AAR）
-//   ② 应用模块关闭混淆与资源缩减
-//   ③ 原生构建使用 ccache 作为编译器启动器
-//   ④ 按 CI_ABI 收窄 ABI 集合
-//
+// CI 构建期注入脚本，不修改应用模块的构建脚本。
 // 用法：./gradlew -I .github/scripts/init.gradle <tasks>
-//
-// 路径必须在 beforeProject 闭包内计算：init 脚本顶层没有 rootDir 可用。
 
 gradle.beforeProject { proj ->
-    proj.afterEvaluate {
-        // ── ① 本地仓库优先 ──
-        // 必须清空后置于首位。项目级 repositories 中 google() 在前，
-        // 追加到末尾会先命中官方 AAR，补丁不生效。
-        def localM2 = new File(proj.rootDir, 'gradle/local-m2')
-        if (localM2.isDirectory()) {
-            def existing = proj.repositories.toList()
-            proj.repositories.clear()
-            proj.repositories.maven { url = localM2.toURI() }
-            existing.each { proj.repositories.add(it) }
-            println("[local-m2] ${proj.path} -> ${localM2}")
+    // ① 在项目求值前注册本地 Maven 仓库
+    def localM2 = new File(proj.rootDir, 'gradle/local-m2')
+    if (localM2.isDirectory()) {
+        def repos = proj.repositories
+        def localM2Uri = localM2.toURI()
+
+        def patchedFirebaseInstallations = repos.maven {
+            name = 'patchedFirebaseInstallations'
+            url = localM2Uri
         }
 
+        repos.exclusiveContent {
+            // 已注册的仓库对象用 forRepositories（复数）
+            forRepositories(patchedFirebaseInstallations)
+            filter {
+                includeModule('com.google.firebase', 'firebase-installations')
+            }
+        }
+
+        println("[local-m2] ${proj.path} -> ${localM2} (firebase-installations only)")
+    }
+
+    proj.plugins.withId('com.android.base') {
         def isApp = proj.plugins.hasPlugin('com.android.application')
         def isLib = proj.plugins.hasPlugin('com.android.library')
         if (!isApp && !isLib) return
 
-        // ── ② 关闭混淆与资源缩减 ──
+        def androidExt = proj.extensions.findByName('android')
+        if (androidExt == null) return
+
+        // ② 应用模块关闭混淆与资源缩减
         if (isApp) {
-            proj.android.buildTypes.all { bt ->
+            androidExt.buildTypes.configureEach { bt ->
                 bt.minifyEnabled = false
                 bt.shrinkResources = false
                 println("[no-minify] ${proj.path} : ${bt.name}")
             }
         }
 
-        // ── ③ ccache ──
-        proj.android.defaultConfig.externalNativeBuild.cmake.arguments(
-            '-DCMAKE_C_COMPILER_LAUNCHER=ccache',
-            '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache'
-        )
-        println("[ccache] ${proj.path}")
+        // ③ 追加 ccache 参数
+        proj.afterEvaluate {
+            def cmakeArgs = androidExt.defaultConfig?.externalNativeBuild?.cmake?.arguments
+            if (cmakeArgs != null) {
+                cmakeArgs.addAll(
+                    '-DCMAKE_C_COMPILER_LAUNCHER=ccache',
+                    '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache'
+                )
+                println("[ccache] ${proj.path}")
+            }
+        }
 
-        // ── ④ 收窄 ABI（CI_ABI 为空时保持仓库默认）──
+        // ④ CI_ABI 为空时保持仓库默认配置
         def wantAbi = System.getenv('CI_ABI')
         if (wantAbi) {
-            def abis = wantAbi.split(',') as Set
-            // 库模块没有 product flavor，只能从 defaultConfig 设置。
-            proj.android.defaultConfig.ndk.abiFilters.clear()
-            abis.each { proj.android.defaultConfig.ndk.abiFilters.add(it) }
-            // flavor 会覆盖 defaultConfig，需逐个再设一次。
-            proj.android.productFlavors.all { f ->
-                f.ndk.abiFilters.clear()
-                abis.each { f.ndk.abiFilters.add(it) }
+            def abis = wantAbi.split(',')
+                .collect { it.trim() }
+                .findAll { it } as Set
+
+            if (abis) {
+                androidExt.defaultConfig.ndk.abiFilters.clear()
+                androidExt.defaultConfig.ndk.abiFilters.addAll(abis)
+
+                androidExt.productFlavors.configureEach { f ->
+                    f.ndk.abiFilters.clear()
+                    f.ndk.abiFilters.addAll(abis)
+                }
+
+                println("[abi] ${proj.path} -> ${abis.join(',')}")
             }
-            println("[abi] ${proj.path} -> ${wantAbi}")
         }
     }
 }
